@@ -39,6 +39,12 @@ const userSchema = new mongoose.Schema({
     lng: Number
   },
 
+  locationMode: {
+    type: String,
+    enum: ['fixed', 'dynamic'],
+    default: 'dynamic'
+  },
+
   categorias: [String],
 
   portfolioImages: [String],

@@ -38,7 +38,8 @@ router.post('/register', async (req, res) => {
     categorias,
     hourlyRate,
     basePrices,
-    nickname // ✅ NUEVO
+    nickname, // ✅ NUEVO
+    locationMode
   } = req.body;
 
   try {
@@ -62,6 +63,7 @@ router.post('/register', async (req, res) => {
   nickname: nickname.toLowerCase(), // 👈 AQUÍ EXACTAMENTE
   role,
   ubicacion,
+  locationMode,
   categorias,
   hourlyRate,
   basePrices,
@@ -349,13 +351,21 @@ router.put('/:id/ubicacion', verifyToken, async (req, res) => {
       return res.status(403).json({ error: 'No autorizado' });
     }
 
+    const usuarioExistente = await User.findById(req.params.id).select('role locationMode');
+    if (!usuarioExistente) return res.status(404).json({ error: 'Usuario no encontrado' });
+
+    if (
+      usuarioExistente.role === 'profesional' &&
+      usuarioExistente.locationMode === 'fixed'
+    ) {
+      return res.status(409).json({ error: 'La ubicación de este profesional es fija' });
+    }
+
     const user = await User.findByIdAndUpdate(
       req.params.id,
       { ubicacion: { lat: latN, lng: lngN } },
       { new: true }
     ).select('-password');
-
-    if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
 
     res.json({ success: true, user });
   } catch (err) {
