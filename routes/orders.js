@@ -6,7 +6,11 @@ const Invoice = require('../models/Invoice');
 const generarFacturaPDF = require('../utils/generarFactura');
 const verifyToken = require('../middleware/verifyToken');
 const mongoose = require('mongoose');
-const haversine = require('haversine-distance'); // si quieres hacer el cálculo a mano
+const {
+  findClosestLocation,
+  isValidLocation,
+  MAX_PROFESSIONAL_DISTANCE_KM
+} = require('../utils/professionalLocations');
 
 // Enmascara "Angel B." -> "A*** B***"
 function maskName(fullName = 'Cliente') {
@@ -311,7 +315,7 @@ router.post('/urgent', verifyToken, async (req, res) => {
 
     // Obtener datos del cliente (ubicación)
     const cliente = await User.findById(clienteId).select('ubicacion').lean();
-    if (!cliente || !cliente.ubicacion?.lat || !cliente.ubicacion?.lng) {
+    if (!cliente || !isValidLocation(cliente.ubicacion)) {
       return res.status(404).json({ error: 'Cliente no encontrado o sin ubicación' });
     }
 
@@ -320,25 +324,18 @@ router.post('/urgent', verifyToken, async (req, res) => {
       role: 'profesional',
       isVerified: true,                            // ⬅️ SOLO VERIFICADOS
       categorias: { $in: [categoria] },
-      'ubicacion.lat': { $exists: true, $ne: null },
-      'ubicacion.lng': { $exists: true, $ne: null }
+      $or: [
+        { 'ubicacion.lat': { $exists: true, $ne: null } },
+        { 'ubicacionesFijas.0': { $exists: true } }
+      ]
     })
-      .select('nombre ubicacion categorias')
+      .select('nombre ubicacion locationMode ubicacionesFijas categorias')
       .lean();
 
-    // Filtrar por distancia (≤ 10 km)
-    const origen = {
-      latitude: Number(cliente.ubicacion.lat),
-      longitude: Number(cliente.ubicacion.lng),
-    };
-
     const profesionalesCercanos = prosCandidatos.filter(p => {
-      const destino = {
-        latitude: Number(p.ubicacion.lat),
-        longitude: Number(p.ubicacion.lng),
-      };
-      const metros = haversine(origen, destino);
-      return metros <= 10000; // 10 km
+      const cercana = findClosestLocation(p, cliente.ubicacion);
+      return cercana !== null &&
+        cercana.distanceKm <= MAX_PROFESSIONAL_DISTANCE_KM;
     });
 
     console.log(`📡 Profesionales verificados en 10km: ${profesionalesCercanos.length}`);
@@ -418,7 +415,7 @@ router.get('/urgent/:profesionalId', verifyToken, async (req, res) => {
 
   try {
     const profesional = await User.findById(profesionalId)
-      .select('isVerified categorias ubicacion role')
+      .select('isVerified categorias ubicacion locationMode ubicacionesFijas role')
       .lean();
 
     if (!profesional || profesional.role !== 'profesional') {
@@ -442,16 +439,6 @@ router.get('/urgent/:profesionalId', verifyToken, async (req, res) => {
     // Si NO quieres filtrar por distancia, responde ordenes tal cual:
     // return res.json(ordenes);
 
-    // Filtra por distancia <= 10 km al profesional
-    if (!profesional.ubicacion?.lat || !profesional.ubicacion?.lng) {
-      return res.json([]); // sin ubicación -> no ve nada
-    }
-
-    const origen = {
-      latitude: Number(profesional.ubicacion.lat),
-      longitude: Number(profesional.ubicacion.lng)
-    };
-
     const ordenesCercanas = ordenes.filter(o => {
       // Necesitas tener guardada ubicación del cliente en la orden
       // Si no la tienes, puedes leerla del usuario cliente:
@@ -465,16 +452,15 @@ router.get('/urgent/:profesionalId', verifyToken, async (req, res) => {
     for (let i = ordenesCercanas.length - 1; i >= 0; i--) {
       const o = ordenesCercanas[i];
       const cliente = await User.findById(o.clienteId).select('ubicacion').lean();
-      if (!cliente?.ubicacion?.lat || !cliente?.ubicacion?.lng) {
+      if (!isValidLocation(cliente?.ubicacion)) {
         ordenesCercanas.splice(i, 1);
         continue;
       }
-      const destino = {
-        latitude: Number(cliente.ubicacion.lat),
-        longitude: Number(cliente.ubicacion.lng)
-      };
-      const metros = haversine(origen, destino);
-      if (metros > 10000) ordenesCercanas.splice(i, 1);
+      const cercana = findClosestLocation(profesional, cliente.ubicacion);
+      if (!cercana ||
+          cercana.distanceKm > MAX_PROFESSIONAL_DISTANCE_KM) {
+        ordenesCercanas.splice(i, 1);
+      }
     }
 
     return res.json(ordenesCercanas);

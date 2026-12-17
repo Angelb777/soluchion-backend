@@ -45,6 +45,12 @@ const userSchema = new mongoose.Schema({
     default: 'dynamic'
   },
 
+  ubicacionesFijas: [{
+    nombre: { type: String, required: true, trim: true },
+    lat: { type: Number, required: true, min: -90, max: 90 },
+    lng: { type: Number, required: true, min: -180, max: 180 }
+  }],
+
   categorias: [String],
 
   portfolioImages: [String],

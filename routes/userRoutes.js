@@ -8,6 +8,12 @@ const verifyToken = require('../middleware/verifyToken');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const {
+  findClosestLocation,
+  isValidLocation,
+  normalizeFixedLocations,
+  MAX_PROFESSIONAL_DISTANCE_KM
+} = require('../utils/professionalLocations');
 
 const profileDir = path.join(__dirname, '..', 'uploads', 'profiles');
 if (!fs.existsSync(profileDir)) {
@@ -39,10 +45,22 @@ router.post('/register', async (req, res) => {
     hourlyRate,
     basePrices,
     nickname, // ✅ NUEVO
-    locationMode
+    locationMode,
+    ubicacionesFijas
   } = req.body;
 
   try {
+    const modoUbicacion = locationMode || 'dynamic';
+    const locales = normalizeFixedLocations(ubicacionesFijas || []);
+
+    if (!['fixed', 'dynamic'].includes(modoUbicacion) || locales === null) {
+      return res.status(400).json({ error: 'Configuración de ubicación inválida' });
+    }
+
+    if (modoUbicacion === 'fixed' && locales.length === 0) {
+      return res.status(400).json({ error: 'Añade al menos un local para usar ubicación fija' });
+    }
+
     // ❌ EMAIL DUPLICADO
     const existenteEmail = await User.findOne({ email });
     if (existenteEmail) {
@@ -62,8 +80,9 @@ router.post('/register', async (req, res) => {
   email,
   nickname: nickname.toLowerCase(), // 👈 AQUÍ EXACTAMENTE
   role,
-  ubicacion,
-  locationMode,
+  ubicacion: modoUbicacion === 'fixed' ? locales[0] : ubicacion,
+  locationMode: modoUbicacion,
+  ubicacionesFijas: locales,
   categorias,
   hourlyRate,
   basePrices,
@@ -188,24 +207,14 @@ router.get('/', async (req, res) => {
   }
 });
 
-function calcularDistanciaKm(lat1, lon1, lat2, lon2) {
-  const R = 6371; // Radio de la Tierra en km
-  const dLat = (lat2 - lat1) * Math.PI / 180;
-  const dLon = (lon2 - lon1) * Math.PI / 180;
-  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-            Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-            Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
-
 // OBTENER PROFESIONALES (con media valoraciones y portfolio)
 // OBTENER PROFESIONALES (con media valoraciones y portfolio)
 router.get('/profesionales', async (req, res) => {
   try {
     const { lat: latCliente, lng: lngCliente } = req.query;
+    const origen = { lat: Number(latCliente), lng: Number(lngCliente) };
 
-    if (!latCliente || !lngCliente) {
+    if (latCliente === undefined || lngCliente === undefined || !isValidLocation(origen)) {
       return res.status(400).json({ error: 'Faltan coordenadas del cliente' });
     }
 
@@ -213,20 +222,17 @@ router.get('/profesionales', async (req, res) => {
     const profesionales = await User.find({
       role: 'profesional',
       isVerified: true,
-      'ubicacion.lat': { $exists: true, $ne: null },
-      'ubicacion.lng': { $exists: true, $ne: null }
+      $or: [
+        { 'ubicacion.lat': { $exists: true, $ne: null } },
+        { 'ubicacionesFijas.0': { $exists: true } }
+      ]
     }).select('-password');
 
     const resultados = await Promise.all(
       profesionales.map(async (pro) => {
-        const distancia = calcularDistanciaKm(
-          parseFloat(latCliente),
-          parseFloat(lngCliente),
-          pro.ubicacion.lat,
-          pro.ubicacion.lng
-        );
+        const cercana = findClosestLocation(pro, origen);
 
-        if (distancia > 10) return null; // ❌ Más de 10 km
+        if (!cercana || cercana.distanceKm > MAX_PROFESSIONAL_DISTANCE_KM) return null;
 
         const valoraciones = await Order.find({
           profesionalId: pro._id,
@@ -247,14 +253,17 @@ router.get('/profesionales', async (req, res) => {
           nombre: pro.nombre,
           email: pro.email,
           categorias: pro.categorias,
-          ubicacion: pro.ubicacion,
+          ubicacion: {
+            lat: cercana.location.lat,
+            lng: cercana.location.lng
+          },
           hourlyRate: pro.hourlyRate,
           basePrices: pro.basePrices,
           portfolioImages: pro.portfolioImages || [],
           isVerified: pro.isVerified,
           mediaValoracion: media,
           totalValoraciones: total,
-          distancia: distancia.toFixed(1)
+          distancia: cercana.distanceKm.toFixed(1)
         };
       })
     );
@@ -305,16 +314,49 @@ router.put('/:id', verifyToken, async (req, res) => {
       return res.status(403).json({ error: 'No autorizado' });
     }
 
-    const { nombre, hourlyRate, basePrices, portfolioImages } = req.body;
+    const existing = await User.findById(userId)
+      .select('role locationMode ubicacionesFijas');
+    if (!existing) return res.status(404).json({ error: 'Usuario no encontrado' });
+
+    const updates = {};
+    for (const field of ['nombre', 'hourlyRate', 'basePrices', 'portfolioImages']) {
+      if (Object.prototype.hasOwnProperty.call(req.body, field)) {
+        updates[field] = req.body[field];
+      }
+    }
+
+    const hasLocationMode = Object.prototype.hasOwnProperty.call(req.body, 'locationMode');
+    const hasFixedLocations = Object.prototype.hasOwnProperty.call(req.body, 'ubicacionesFijas');
+    if (hasLocationMode || hasFixedLocations) {
+      if (existing.role !== 'profesional') {
+        return res.status(403).json({ error: 'Solo los profesionales pueden cambiar su ubicación' });
+      }
+
+      const locationMode = hasLocationMode
+        ? req.body.locationMode
+        : existing.locationMode || 'dynamic';
+      if (!['fixed', 'dynamic'].includes(locationMode)) {
+        return res.status(400).json({ error: 'Modo de ubicación inválido' });
+      }
+
+      const fixedLocations = hasFixedLocations
+        ? normalizeFixedLocations(req.body.ubicacionesFijas)
+        : normalizeFixedLocations(existing.ubicacionesFijas || []);
+
+      if (fixedLocations === null) {
+        return res.status(400).json({ error: 'La lista de locales no es válida' });
+      }
+      if (locationMode === 'fixed' && fixedLocations.length === 0) {
+        return res.status(400).json({ error: 'Añade al menos un local para usar ubicación fija' });
+      }
+
+      updates.locationMode = locationMode;
+      if (hasFixedLocations) updates.ubicacionesFijas = fixedLocations;
+    }
 
     const actualizado = await User.findByIdAndUpdate(
       userId,
-      {
-        nombre,
-        hourlyRate,
-        basePrices,
-        portfolioImages,
-      },
+      updates,
       { new: true }
     ).select('-password');
 
@@ -330,7 +372,8 @@ router.put('/:id', verifyToken, async (req, res) => {
 // ⬇️ Añade esto antes del export
 router.get('/:id', async (req, res) => {
   try {
-    const user = await User.findById(req.params.id).select('-password');
+    const user = await User.findById(req.params.id)
+      .select('-password -ubicacionesFijas');
     if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
     res.json(user);
   } catch (error) {
@@ -346,6 +389,10 @@ router.put('/:id/ubicacion', verifyToken, async (req, res) => {
     // Fuerza a número por si llegan como string
     const latN = Number(req.body.lat);
     const lngN = Number(req.body.lng);
+
+    if (!isValidLocation({ lat: latN, lng: lngN })) {
+      return res.status(400).json({ error: 'Coordenadas inválidas' });
+    }
 
     if (req.user.id !== req.params.id) {
       return res.status(403).json({ error: 'No autorizado' });
